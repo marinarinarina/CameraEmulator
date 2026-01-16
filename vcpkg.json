@@ -1,0 +1,10 @@
+{
+  "name": "camera-emulator",
+  "version": "1.0.0",
+  "dependencies": [
+    "wxwidgets",
+    "live555",
+    "ffmpeg"
+  ],
+  "builtin-baseline": "latest"
+}
