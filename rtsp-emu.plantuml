@@ -1,0 +1,152 @@
+@startuml
+title RTSP Camera Emulator - Overall Architecture
+
+skinparam shadowing false
+skinparam componentStyle rectangle
+skinparam packageStyle rectangle
+skinparam defaultFontName "Malgun Gothic"
+
+' =========================
+' External Actors / Systems
+' =========================
+actor "사용자\n(개발/QA/운영)" as USER
+node "NVR / VMS / Client\n(RTSP Client)" as CLIENT
+node "기존 USB 카메라 보드\n(기존 RTSP 서버)" as LEGACY
+node "PCAP 파일/캡처 저장소" as PCAP
+
+' =========================
+' Main Product Node
+' =========================
+node "RTSP 카메라 에뮬레이터\n(제품/서비스)" as EMU {
+
+  package "Presentation" {
+    [Web UI] as WEBUI
+    [REST API\n/api/v1] as API
+  }
+
+  package "Core Domain" {
+    database "Profile Store\n(JSON/YAML/DB)\n- CameraProfile\n- Presets\n- Versions" as STORE
+    [Instance Manager\n- create/start/stop\n- multi-instance] as IM
+  }
+
+  package "Probe / Capture" {
+    [Probe Orchestrator\n- RTSP Probe Job\n- PCAP Import] as PROBE
+    [RTSP/SDP Analyzer\n- DESCRIBE/SETUP/PLAY\n- SDP normalize] as SDPANA
+    [RTP/RTCP Analyzer\n- timing/size/jitter\n- loss/reorder] as RTPANA
+    [Bitstream Analyzer (옵션)\n- SPS/PPS\n- profile/level\n- GOP/IDR] as BITANA
+    [Capture Service\n- PCAP capture trigger\n- export] as CAP
+  }
+
+  package "Emulation Engine" {
+    [Emulation Controller\n- mode select\n- profile bind] as ECTRL
+
+    package "Stream Sources" {
+      [Trace Replay Source\n(PCAP/EventLog)] as SRC_REPLAY
+      [Synthetic Source\n(Test Pattern / File)] as SRC_SYN
+      [Live Source (옵션)\n(USB Capture)] as SRC_LIVE
+    }
+
+    [Bitstream Adapter (옵션)\n- SPS/PPS injection\n- AnnexB/AVCC normalize] as ADAPT
+    [Packetizer\n- H264 FU-A/STAP-A\n- H265] as PACK
+    [Timestamp Generator\n- RTP ts (90k)\n- RTCP SR mapping] as TS
+    [Traffic Shaper ★\n- pacing(burst)\n- jitter/loss/reorder\n- rate control] as SHAPER
+  }
+
+  package "RTSP / RTP Server" {
+    [RTSP Server\n- OPTIONS/DESCRIBE/SETUP/PLAY\n- UDP/TCP interleaved] as RTSPS
+    [Session Manager\n- per-client state\n- SSRC/Seq] as SESS
+    [RTP/RTCP Sender\n- UDP sockets\n- TCP interleaved] as SENDER
+  }
+
+  package "Observability" {
+    [Metrics\n- fps/bps\n- jitter/loss\n- clients] as METRICS
+    [Logs\n- RTSP req/resp\n- SDP\n- errors] as LOGS
+    [Diagnostics API\n- validate/selfTest\n- capture] as DIAG
+  }
+}
+
+' =========================
+' User Flow Wiring
+' =========================
+USER --> WEBUI : 설정/조회
+WEBUI --> API : REST 호출
+API --> STORE : 프로파일 CRUD
+API --> IM : 인스턴스 생성/제어
+API --> DIAG : 진단/캡처/자체테스트
+DIAG --> METRICS
+DIAG --> LOGS
+
+' =========================
+' Probe Flow
+' =========================
+API --> PROBE : (1) Probe 요청\n(기존 RTSP/PCAP)
+PROBE --> SDPANA
+PROBE --> RTPANA
+PROBE --> BITANA
+PROBE --> CAP : (옵션) 캡처 트리거/수집
+CAP --> PCAP : 저장/로드
+SDPANA --> STORE : 프로파일(SDP) 갱신
+RTPANA --> STORE : 트래픽 모델 저장
+BITANA --> STORE : 비트스트림 특성 저장
+
+LEGACY --> SDPANA : RTSP/SDP 응답
+LEGACY --> RTPANA : RTP/RTCP 트래픽
+
+' =========================
+' Emulation / Serving Flow
+' =========================
+IM --> ECTRL : 인스턴스에 프로파일 바인딩
+ECTRL --> STORE : CameraProfile 로드
+
+ECTRL --> SRC_REPLAY : Replay 모드
+ECTRL --> SRC_SYN : Synthetic 모드
+ECTRL --> SRC_LIVE : Live(USB) 모드 (옵션)
+
+SRC_REPLAY --> ADAPT : (옵션)
+SRC_SYN --> ADAPT : (옵션)
+SRC_LIVE --> ADAPT : (옵션)
+
+ADAPT --> PACK
+PACK --> TS
+TS --> SHAPER
+SHAPER --> SESS
+SESS --> SENDER
+RTSPS --> SESS
+RTSPS --> CLIENT : RTSP 제어 채널
+SENDER --> CLIENT : RTP/RTCP 송출
+
+' =========================
+' Observability Taps
+' =========================
+RTSPS --> LOGS
+SESS --> METRICS
+SENDER --> METRICS
+SHAPER --> METRICS
+PROBE --> LOGS
+PROBE --> METRICS
+
+' =========================
+' Notes / Modes
+' =========================
+note right of SRC_REPLAY
+Trace Replay:
+- 실제 카메라 트래픽을
+  시간/패킷 시퀀스 그대로 재생
+- 가장 "복사"에 가까움
+end note
+
+note right of SRC_SYN
+Synthetic:
+- 프로파일 값에 맞춰
+  프레임/비트레이트/패킷화 합성
+- 부하 스케일 조절 용이
+end note
+
+note bottom of SHAPER
+Traffic Shaper가 "실제 카메라 느낌"을 좌우:
+- 프레임당 버스트 송출
+- 지터/드롭/재정렬
+- 평균/피크 레이트
+end note
+
+@enduml
